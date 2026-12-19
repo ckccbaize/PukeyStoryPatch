@@ -88,6 +88,17 @@ local function next_keystream_u64(state)
     return state, z
 end
 
+-- Read 64-bit words as two 32-bit integers. Some UE4SS/Lua builds return
+-- selected I8 values as strings, which cannot be used with bitwise operators.
+local function unpack_u64_le(data, pos)
+    local lo, hi, next_pos = string.unpack("<I4I4", data, pos)
+    return (lo & 0xffffffff) | ((hi & 0xffffffff) << 32), next_pos
+end
+
+local function pack_u64_le(value)
+    return string.pack("<I4I4", value & 0xffffffff, (value >> 32) & 0xffffffff)
+end
+
 local function xor_decrypt(data, seed64)
     local n = #data
     local out = {}
@@ -97,10 +108,10 @@ local function xor_decrypt(data, seed64)
 
     for i = 1, full_blocks do
         local v
-        v, pos = string.unpack("<I8", data, pos)
+        v, pos = unpack_u64_le(data, pos)
         local ks
         state, ks = next_keystream_u64(state)
-        out[i] = string.pack("<I8", v ~ ks)
+        out[i] = pack_u64_le(v ~ ks)
     end
 
     local rem = n % 8
@@ -134,7 +145,10 @@ function Pak.Mount(pakPath, masterKeyU64)
         return false
     end
 
-    local salt, count, toc_offset, toc_size = string.unpack("<I8I4I8I4", header, 9)
+    local salt = unpack_u64_le(header, 9)
+    local count = string.unpack("<I4", header, 17)
+    local toc_offset = unpack_u64_le(header, 21)
+    local toc_size = string.unpack("<I4", header, 29)
     f:seek("set", toc_offset)
     local enc_toc = f:read(toc_size)
     f:close()
@@ -148,7 +162,9 @@ function Pak.Mount(pakPath, masterKeyU64)
     local entries = {}
     local p = 1
     for _ = 1, count do
-        local h, off, sz, ext = string.unpack("<I8I8I4c8", toc_raw, p)
+        local h = unpack_u64_le(toc_raw, p)
+        local off = unpack_u64_le(toc_raw, p + 8)
+        local sz, ext = string.unpack("<I4c8", toc_raw, p + 16)
         p = p + 28
         ext = ext:gsub("%z+$", "")
         entries[h] = { offset = off, size = sz, ext = ext }

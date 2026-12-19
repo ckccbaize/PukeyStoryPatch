@@ -1412,9 +1412,22 @@ end
 
 local event_scan_until = 0
 
+local function has_story_work()
+    return active_graph.active
+        or #image_replacements > 0
+        or #cutscene_overrides > 0
+        or #post_event_rules > 0
+end
+
 local function ensure_image_hooks()
     if hooks_registered then return end
     hooks_registered = true
+
+    local function register_native_hook(name, path, callback)
+        -- UE4SS defers native-hook removal until a later invocation. Repeatedly
+        -- unregistering/re-registering during play can invalidate Lua callbacks.
+        Hooks.Register("Story." .. name, path, callback)
+    end
 
     local function on_tex_param_hook(hookName, selfObj, texParam)
         event_scan_until = os.clock() + 8.0
@@ -1442,10 +1455,8 @@ local function ensure_image_hooks()
         { name = "ShowOverlayImage",        path = "/Script/Bacchus.BCS_ComicEventWidget:ShowOverlayImage" },
     }
     for _, t in ipairs(targets) do
-        pcall(function()
-            RegisterHook(t.path, function(selfObj, texParam)
-                on_tex_param_hook(t.name, selfObj, texParam)
-            end)
+        register_native_hook(t.name, t.path, function(selfObj, texParam)
+            on_tex_param_hook(t.name, selfObj, texParam)
         end)
     end
 
@@ -1453,10 +1464,9 @@ local function ensure_image_hooks()
         "/Script/Bacchus.BCS_DialogueSubsystem:SetDialogueVisible",
         "/Script/Bacchus.BCS_ComicEventWidget:HandleDialogueVisibleChanged",
     }) do
-        pcall(function()
-            RegisterHook(evFn, function()
-                event_scan_until = os.clock() + 30.0
-            end)
+        local hookName = evFn:match(":([^:]+)$") or evFn
+        register_native_hook(hookName, evFn, function()
+            event_scan_until = os.clock() + 30.0
         end)
     end
 
@@ -1464,17 +1474,25 @@ local function ensure_image_hooks()
         "/Script/Bacchus.BCS_DialogueSubsystem:BroadcastFinishDialogueTextAnimation",
         "/Script/Bacchus.BCS_DialogueSubsystem:BroadcastFinishDialogueTextAnimationForRequest",
     }) do
-        pcall(function()
-            RegisterHook(dlgFn, function()
-                event_scan_until = os.clock() + 30.0
-                if active_graph.active and active_graph.state == "line" then
-                    if (os.clock() - (active_graph.lineShownAt or 0)) >= 0.08 then
-                        active_graph.lineAnimFinished = true
-                    end
+        local hookName = dlgFn:match(":([^:]+)$") or dlgFn
+        register_native_hook(hookName, dlgFn, function()
+            event_scan_until = os.clock() + 30.0
+            if active_graph.active and active_graph.state == "line" then
+                if (os.clock() - (active_graph.lineShownAt or 0)) >= 0.08 then
+                    active_graph.lineAnimFinished = true
                 end
-            end)
+            end
         end)
     end
+end
+
+local function stop_watcher()
+    if watcher_registered then
+        Values.UnregisterTick("PF_StoryWatcher")
+        watcher_registered = false
+    end
+    -- Keep any already-registered native hooks as inert trampolines. Their
+    -- callbacks return immediately without work while the patch is disabled.
 end
 
 Hooks.OnMapLoaded(function()
@@ -1507,6 +1525,12 @@ Hooks.OnMapLoaded(function()
 end)
 
 local function ensure_watcher()
+    -- A disabled patch must do no UObject polling. Cold-disabled installs also
+    -- register no native hooks; hooks used by a previous enable stay inert.
+    if not has_story_work() then
+        stop_watcher()
+        return
+    end
     ensure_image_hooks()
     if watcher_registered then return end
     local last_idle_scan_at = 0
@@ -1520,6 +1544,10 @@ local function ensure_watcher()
     watcher_registered = true
 
     Values.RegisterTick("PF_StoryWatcher", function()
+        if not has_story_work() then
+            stop_watcher()
+            return
+        end
         -- 0. JSON 剧情图运行期状态机：持续保活原生 ComicEventWidget + 监听推进/选项点击
         if active_graph.active then
             if Conn.IsValid(active_graph.nativeComic) then

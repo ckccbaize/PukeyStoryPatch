@@ -29,6 +29,39 @@ local function slate_color(c)
     return { SpecifiedColor = c, ColorUseRule = 0 }
 end
 
+--- 以 1080p 为设计基准，按实际游戏视口等比缩放；同时限制宽度，兼容 720p 与超宽屏。
+--- 这里读取的是游戏视口而不是 Windows 桌面分辨率，因此窗口模式和显示器 DPI 缩放也能工作。
+function UI.GetViewportMetrics(world)
+    world = world or Conn.GetWorld()
+    local wll = Conn.StaticFind("/Script/UMG.Default__WidgetLayoutLibrary")
+    if Conn.IsValid(wll) and Conn.IsValid(world) then
+        local ok, size = pcall(function() return wll:GetViewportSize(world) end)
+        local okDpi, dpi = pcall(function() return wll:GetViewportScale(world) end)
+        dpi = (okDpi and tonumber(dpi) and dpi > 0) and dpi or 1.0
+        if ok and size and tonumber(size.X) and tonumber(size.Y) and size.X > 0 and size.Y > 0 then
+            -- GetViewportSize 返回物理像素，而 UMG DesiredSize/RenderScale 使用 Slate 逻辑单位。
+            -- 在 4K + 150% DPI 下必须先除以 GetViewportScale，避免引擎与我们重复放大。
+            local logicalWidth = size.X / dpi
+            local logicalHeight = size.Y / dpi
+            local scale = math.min(logicalHeight / 1080.0, logicalWidth / 1600.0)
+            scale = math.max(0.5, math.min(3.0, scale))
+            return {
+                width = logicalWidth,
+                height = logicalHeight,
+                physicalWidth = size.X,
+                physicalHeight = size.Y,
+                dpiScale = dpi,
+                scale = scale,
+            }
+        end
+    end
+    return { width = 1920, height = 1080, physicalWidth = 1920, physicalHeight = 1080, dpiScale = 1.0, scale = 1.0 }
+end
+
+function UI.GetViewportScale(world)
+    return UI.GetViewportMetrics(world).scale
+end
+
 --- 自动解析本模组自带的哥特 UI 贴图目录
 local function get_ui_assets_dir()
     local info = debug.getinfo(1, "S")
@@ -140,7 +173,20 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         cursorSlot = nil,
         rawLmbPending = false,
         rawLmbBound = false,
+        viewportScale = 1.0,
+        requestedScale = 1.0,
+        viewportWidth = 1920,
+        viewportHeight = 1080,
+        physicalWidth = 1920,
+        physicalHeight = 1080,
+        dpiScale = 1.0,
+        needsContentFit = false,
+        frameSlot = nil,
     }
+
+    function panel:GetViewportMetrics()
+        return UI.GetViewportMetrics(Conn.GetWorld())
+    end
 
     local function reset_refs()
         panel.visible = false
@@ -148,6 +194,8 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         panel.widget = nil
         panel.tree = nil
         panel.frame, panel.rects = nil, nil
+        panel.frameSlot = nil
+        panel.needsContentFit = false
         panel.contentBox = nil
         panel.titleText = nil
         panel.headerBtnText = nil
@@ -453,6 +501,14 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             self.widget = w
             self.tree = w.WidgetTree
             self.worldAddr = current_world_addr()
+            local viewport = self:GetViewportMetrics()
+            self.viewportScale = viewport.scale
+            self.requestedScale = viewport.scale
+            self.viewportWidth = viewport.width
+            self.viewportHeight = viewport.height
+            self.physicalWidth = viewport.physicalWidth
+            self.physicalHeight = viewport.physicalHeight
+            self.dpiScale = viewport.dpiScale
             self.fontObj = find_game_font_object()
             self.textures = load_theme_textures()
 
@@ -482,6 +538,11 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             frameBorder:SetPadding({ Left = 34, Top = 36, Right = 34, Bottom = 34 })
             self.frame = frameBorder
             frameBorder:SetRenderTransformAngle(self.angle)
+            pcall(function()
+                local pivot = self.center and 0.5 or 0.0
+                frameBorder:SetRenderTransformPivot({ X = pivot, Y = pivot })
+                frameBorder:SetRenderScale({ X = self.viewportScale, Y = self.viewportScale })
+            end)
 
             local cSlot = canvas:AddChildToCanvas(frameBorder)
             if Conn.IsValid(cSlot) then
@@ -491,7 +552,8 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                         cSlot:SetAlignment({ X = 0.5, Y = 0.5 })
                     end)
                 end
-                cSlot:SetPosition({ X = self.posX, Y = self.posY })
+                local positionScale = self.center and 1.0 or self.viewportScale
+                cSlot:SetPosition({ X = self.posX * positionScale, Y = self.posY * positionScale })
                 cSlot:SetSize({ X = self.width, Y = self.height })
                 cSlot:SetAutoSize(true)
             end
@@ -567,6 +629,10 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 self.buildCallback(self)
             end
 
+            -- AddToViewport 后首个布局帧再读取 DesiredSize；构建时尚未排版，尺寸可能为零。
+            self.frameSlot = cSlot
+            self.needsContentFit = true
+
             -- 3D 场景专用游戏内虚拟光标（置顶 + HitTestInvisible 不挡点击）
             local curOuter = new_widget("/Script/UMG.Border", self.name .. "_VirtCursorOuter")
             local curInner = new_widget("/Script/UMG.Border", self.name .. "_VirtCursorInner")
@@ -603,7 +669,9 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
 
         self._building = false
         self:_startSingleLoop()
-        Log.Info("UI", "Built Gothic native in-game UMG menu: " .. self.name)
+        Log.Info("UI", string.format("Built %s at physical %.0fx%.0f, logical %.0fx%.0f, DPI %.3f, scale %.3f",
+            self.name, self.physicalWidth, self.physicalHeight, self.viewportWidth, self.viewportHeight,
+            self.dpiScale, self.viewportScale))
         return true
     end
 
@@ -629,6 +697,27 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 pcall(function() entry.tb:SetColorAndOpacity(slate_color(UI.Colors.RoseText)) end)
             end
         end
+    end
+
+    local function fitContentToViewport(self)
+        if not self.needsContentFit or not Conn.IsValid(self.frame) then return end
+        local ok, desired = pcall(function() return self.frame:GetDesiredSize() end)
+        if not ok or not desired or desired.X <= 0 or desired.Y <= 0 then return end
+        self.needsContentFit = false
+
+        local fitScale = math.min(self.requestedScale,
+            (self.viewportWidth * 0.90) / desired.X,
+            (self.viewportHeight * 0.90) / desired.Y)
+        fitScale = math.max(0.35, fitScale)
+        self.viewportScale = fitScale
+        pcall(function()
+            self.frame:SetRenderScale({ X = fitScale, Y = fitScale })
+            if not self.center and Conn.IsValid(self.frameSlot) then
+                self.frameSlot:SetPosition({ X = self.posX * fitScale, Y = self.posY * fitScale })
+            end
+        end)
+        Log.Info("UI", string.format("Content fit set %s scale to %.3f (desired %.0fx%.0f, viewport %.0fx%.0f)",
+            self.name, fitScale, desired.X, desired.Y, self.viewportWidth, self.viewportHeight))
     end
 
     -- Reconstruct this menu's auto-sized boxes without marshaling FGeometry.
@@ -678,7 +767,15 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             self.rects = r
         end
         local a = math.rad(-self.angle)
-        local dx,dy = x-self.posX-w/2,y-self.posY-h/2
+        local scale = self.viewportScale or 1.0
+        local px = self.center and self.viewportWidth / 2 or self.posX * scale
+        local py = self.center and self.viewportHeight / 2 or self.posY * scale
+        local dx,dy
+        if self.center then
+            dx,dy = (x-px)/scale,(y-py)/scale
+        else
+            dx,dy = (x-px)/scale-w/2,(y-py)/scale-h/2
+        end
         local lx = w/2+dx*math.cos(a)-dy*math.sin(a)
         local ly = h/2+dx*math.sin(a)+dy*math.cos(a)
         for _,b in ipairs(r) do
@@ -706,31 +803,59 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
         Values.RegisterTick("UI:" .. self.name, function()
             if not self.visible or not self:IsAlive() then return end
 
+            local viewport = self:GetViewportMetrics()
+            if math.abs(viewport.scale - self.requestedScale) > 0.001
+                or viewport.width ~= self.viewportWidth or viewport.height ~= self.viewportHeight then
+                Log.Info("UI", string.format("Viewport changed to %dx%d; rebuilding %s at scale %.3f",
+                    viewport.width, viewport.height, self.name, viewport.scale))
+                self:Rebuild()
+                return
+            end
+
+            fitContentToViewport(self)
+
             local is3DVirtual = (self.inputCaptured and self.prevShowMouseCursor == false)
             local vx,vy,target
             local absPos = nil
             local world = Conn.GetWorld()
-            local sbl = is3DVirtual and Conn.StaticFind("/Script/UMG.Default__SlateBlueprintLibrary") or nil
+            local sbl = Conn.StaticFind("/Script/UMG.Default__SlateBlueprintLibrary")
+            local mouseLayout = Conn.StaticFind("/Script/UMG.Default__WidgetLayoutLibrary")
+            if Conn.IsValid(mouseLayout) then
+                local okAbs, ap = pcall(function() return mouseLayout:GetMousePositionOnPlatform() end)
+                if okAbs and ap then absPos = ap end
+            end
+            -- Platform mouse coordinates are physical pixels; Slate geometry uses logical units.
+            -- Normalize once here so hit testing works at 1080p, 1440p, 4K and fractional DPI.
+            local slateAbsPos = nil
+            if absPos and viewport.dpiScale and viewport.dpiScale > 0 then
+                slateAbsPos = {
+                    X = absPos.X / viewport.dpiScale,
+                    Y = absPos.Y / viewport.dpiScale,
+                }
+            end
 
-            -- 3D 场景无硬件光标时：每帧 (~30fps) 实时同步游戏内虚拟光标，并获取绝对平台坐标供 IsUnderLocation 精确命中
+            -- Viewport coordinates drive the layout fallback in both 2D and 3D. This avoids
+            -- UE4SS returning an empty FGeometry for dynamically-created buttons.
             if is3DVirtual then
                 local wll = Conn.StaticFind("/Script/UMG.Default__WidgetLayoutLibrary")
                 if Conn.IsValid(world) and Conn.IsValid(wll) then
                     local okAbs, ap = pcall(function() return wll:GetMousePositionOnPlatform() end)
                     if okAbs and ap then absPos = ap end
-
-                    local okPos, pos = pcall(function() return wll:GetMousePositionOnViewport(world) end)
-                    if okPos and pos and pos.X and pos.Y then
-                        vx,vy = pos.X,pos.Y
-                        if Conn.IsValid(self.cursorWidget) and Conn.IsValid(self.cursorSlot) then
-                            pcall(function()
-                                self.cursorWidget:SetVisibility(3) -- HitTestInvisible
-                                self.cursorSlot:SetPosition({ X = pos.X - 6, Y = pos.Y - 6 })
-                            end)
-                        end
+                end
+            end
+            if Conn.IsValid(world) and Conn.IsValid(mouseLayout) then
+                local okPos, pos = pcall(function() return mouseLayout:GetMousePositionOnViewport(world) end)
+                if okPos and pos and pos.X and pos.Y then
+                    vx,vy = pos.X,pos.Y
+                    if is3DVirtual and Conn.IsValid(self.cursorWidget) and Conn.IsValid(self.cursorSlot) then
+                        pcall(function()
+                            self.cursorWidget:SetVisibility(3) -- HitTestInvisible
+                            self.cursorSlot:SetPosition({ X = pos.X - 6, Y = pos.Y - 6 })
+                        end)
                     end
                 end
-            elseif Conn.IsValid(self.cursorWidget) then
+            end
+            if not is3DVirtual and Conn.IsValid(self.cursorWidget) then
                 pcall(function() self.cursorWidget:SetVisibility(1) end)
             end
 
@@ -754,7 +879,7 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             self.lastLmb = lmbDown
             local hit, geoError = false, nil
             -- Use the rendered cursor and button from the same Slate layout pass.
-            local tip, sample
+            local tip
             if is3DVirtual and Conn.IsValid(sbl) and Conn.IsValid(self.cursorWidget) then
                 local ok, point = pcall(function()
                     local g = self.cursorWidget:GetCachedGeometry()
@@ -765,18 +890,10 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 end)
                 if ok then tip = point else geoError = tostring(point) end
             end
-            if vx and is3DVirtual and self.name == "PukeyCheatMenuUMG" and not self.center then
+            if vx and (self.center or (is3DVirtual and self.name == "PukeyCheatMenuUMG")) then
                 local ok, result = pcall(layoutHit,self,vx,vy)
                 if ok then target=result else geoError=tostring(result) end
-                if edge then Log.Info("UI", "F1v3 viewport="..vx..","..vy.." rects="..tostring(self.rects and #self.rects).." err="..tostring(geoError)) end
-            end
-            if edge then
-                local function xy(v)
-                    if not v then return "nil" end
-                    return tostring(v.X) .. "," .. tostring(v.Y)
-                end
-                Log.Info("UI", "F1v2 tip=" .. xy(tip) .. " platform=" .. xy(absPos)
-                    .. " buttons=" .. tostring(#self.buttons) .. " slate=" .. tostring(Conn.IsValid(sbl)))
+                if edge then Log.Info("UI", "Layout hit viewport="..vx..","..vy.." target="..tostring(target ~= nil).." rects="..tostring(self.rects and #self.rects).." err="..tostring(geoError)) end
             end
             for _, entry in ipairs(self.buttons or {}) do
                 if Conn.IsValid(entry.btn) then
@@ -791,9 +908,6 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                             local g = entry.btn:GetCachedGeometry()
                             local sz = sbl:GetLocalSize(g)
                             local pt = sbl:AbsoluteToLocal(g, tip)
-                            if edge and not sample then
-                                sample = string.format("local=%.1f,%.1f size=%.1fx%.1f", pt.X, pt.Y, sz.X, sz.Y)
-                            end
                             if sz.X <= 0 or sz.Y <= 0 then return nil end
                             return pt.X >= 0 and pt.Y >= 0 and pt.X < sz.X and pt.Y < sz.Y
                         end)
@@ -802,11 +916,21 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                         elseif not ok then
                             geoError = tostring(inside)
                         end
-                    elseif not isHovered and absPos and Conn.IsValid(sbl) then
-                        local ok, inside = pcall(function()
-                            return sbl:IsUnderLocation(entry.btn:GetCachedGeometry(), absPos)
-                        end)
-                        if ok then isHovered = inside == true else geoError = tostring(inside) end
+                    elseif not isHovered and slateAbsPos and Conn.IsValid(sbl) then
+                        local positions = { slateAbsPos }
+                        if viewport.dpiScale ~= 1.0 then table.insert(positions, absPos) end
+                        for _, position in ipairs(positions) do
+                            local ok, inside = pcall(function()
+                                return sbl:IsUnderLocation(entry.btn:GetCachedGeometry(), position)
+                            end)
+                            -- Geometry fallback for non-centered legacy panels.
+                            if not ok then
+                                geoError = tostring(inside)
+                            elseif inside == true then
+                                isHovered = true
+                                break
+                            end
+                        end
                     end
 
                     if isHovered ~= entry.wasHovered then
@@ -832,7 +956,6 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             end
             if edge or self.probeInput then
                 self.probeInput = false
-                if sample then Log.Info("UI", "F1v2 first " .. sample) end
                 Log.Info("UI", string.format("Input bind=%s raw=%s down=%s hit=%s abs=%s geoError=%s",
                     tostring(self.rawLmbBound), tostring(rawClick), tostring(lmbDown),
                     tostring(hit), tostring(absPos ~= nil), tostring(geoError)))
@@ -846,6 +969,17 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
 
     function panel:SetOnTick(fn)
         self.onTick = fn
+    end
+
+    local function center_mouse_cursor()
+        local pc = Conn.GetPlayerController()
+        if not Conn.IsValid(pc) then return end
+        local viewport = panel:GetViewportMetrics()
+        pcall(function()
+            pc:SetMouseLocation(
+                math.floor(viewport.physicalWidth * 0.5 + 0.5),
+                math.floor(viewport.physicalHeight * 0.5 + 0.5))
+        end)
     end
 
     local function enter_ui_input_mode()
@@ -874,6 +1008,15 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
             Log.Info("UI", string.format("Enter UI mode (prevCursor=%s, prevShape=%s, prevCapture=%s, uinav=%s, autoHide=%s)",
                 tostring(panel.prevShowMouseCursor), tostring(panel.prevCursorShape), tostring(panel.prevCaptureMode),
                 tostring(Conn.IsValid(uinav)), tostring(panel.prevAutoHideMouse)))
+        end
+
+        -- 标题页等原生 2D UI 已有自己的输入模式。不要把焦点转给临时面板，
+        -- 否则关闭面板后第一次点击只会被 Slate 用来恢复焦点，而不会触发原生按钮。
+        -- 此模式下面板按钮由现有 UButton/原始鼠标命中逻辑处理，不需要抢占焦点。
+        if panel.prevShowMouseCursor then
+            center_mouse_cursor()
+            Log.Info("UI", "Preserve native 2D input mode (no focus transfer)")
+            return
         end
 
         pcall(function()
@@ -933,7 +1076,7 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                             Log.Warn("UI", "WidgetBlueprintLibrary unavailable")
                         end
                         pcall(function() panel.widget:SetKeyboardFocus() end)
-                        pcall(function() pc2:SetMouseLocation(240, 260) end)
+                        center_mouse_cursor()
                     end
                 end)
             end)
@@ -981,6 +1124,17 @@ function UI.CreateInGamePanel(name, buildCallback, opts)
                 pcall(function() wbl:SetInputMode_GameOnly(pc, true) end)
                 pcall(function() wbl:SetFocusToGameViewport() end)
             end
+        else
+            -- 打开时没有改变 2D 输入模式，因此关闭时也不能调用 GameOnly/GameAndUI
+            -- 或 SetFocusToGameViewport 覆盖游戏原生 UINav 的焦点与鼠标状态。
+            pcall(function()
+                pc.bShowMouseCursor = true
+                if prevShape ~= nil then
+                    pc.CurrentMouseCursor = prevShape
+                    pc.DefaultMouseCursor = prevShape
+                end
+            end)
+            Log.Info("UI", "Native 2D input mode preserved on close")
         end
     end
 
